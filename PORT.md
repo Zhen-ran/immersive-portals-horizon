@@ -32,7 +32,7 @@ Status: `todo`, `coded`, `done`, `adapted`, `blocked`, `dropped`.
 | B15 | A leashed mob follows its owner through portals, including upright ones (walks to a ground approach beside the portal, not into its centre) | observed: horizontal portals verified by the player; the upright-portal fix is unverified | leash/navigation API still to map | | todo |
 | B16 | You can break and use blocks and hit entities through a portal; sounds carry through | docs: upstream wiki `portals.md` | through-portal raycast hook not found yet | | blocked |
 | B17 | Portal-in-portal viewing (see an end portal through a nether portal) | docs: fork README | rendering recursion, blocked as B1 | | blocked |
-| B18 | Same-level linked portals and mirrors (openings in one dimension) | docs: upstream wiki | `Passage` API: `register_passage`, `player_passage_cross`, client `cross_passage` (SDK `world/passage.rs`, book `how-to/passages.md` at the pin) | | todo |
+| B18 | Same-level linked portals and mirrors (openings in one dimension) | docs: upstream wiki | `Passage` API: `register_passage`, `player_passage_cross`, client `cross_passage` (SDK `world/passage.rs`, book `how-to/passages.md` at the pin); gateway pairs register both ways and the client crosses on the eye/feet step (singleplayer; dedicated clients have no passage-list API yet) | rule:pairing_takes_nearest_first | coded |
 | B19 | Settings for the behaviours above | docs: wiki `config-options.md` | `register_setting` with `SettingSpec::toggle` | | coded |
 | B20 | Cut features stay cut: custom portal wand/stick, helper blocks, gravity-changing portals, no NeoForge build | docs: fork README | none needed | | dropped |
 
@@ -59,7 +59,7 @@ Only builds that were checked.
 
 | Build | `check` and `fits` | Tests | Played |
 |---|---|---|---|
-| 0632bb989214233e82dcd837950a521c15d97d02 | `cargo horizon-mod check` pass (19 API items, portable); direct `build` packs a source-only `.hmod` (no MSVC SDK assets for a direct DLL build); launcher `native-build` (installed+enabled path) compiled `immersive_portals` into `native-0632bb9-10b32388cde1`, left_out empty | `cargo test`: 5 passed | no |
+| 0632bb989214233e82dcd837950a521c15d97d02 | `cargo horizon-mod check` pass (19 API items, portable); direct `build` packs a source-only `.hmod` (no MSVC SDK assets for a direct DLL build); launcher `native-build` (installed+enabled path) compiled `immersive_portals` into `native-0632bb9-10b32388cde1`, then slice 2 into `native-0632bb9-6259d4242ce6` (163 API items), left_out empty both times | `cargo test`: 11 passed | no |
 
 ## Debt
 
