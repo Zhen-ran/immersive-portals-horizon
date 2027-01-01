@@ -15,7 +15,7 @@ Status: `todo`, `coded`, `done`, `adapted`, `blocked`, `dropped`.
 
 | ID | Behaviour | Evidence | Horizon home | Proof | Status |
 |---|---|---|---|---|---|
-| B1 | Looking at a lit nether portal shows the destination side live | docs: fork README; observed: Java fork playtest 2027-01-01 | native-route render mixin (no second-view hook found in the pinned SDK) | | blocked |
+| B1 | Looking at a lit nether portal shows the destination side live | docs: fork README; observed: Java fork playtest 2027-01-01 | destination level is streamed to the client as a viewed level (`player.set_chunk_areas`, engine horizon#3716); drawing the viewed world through the opening is the remaining native render slice | | blocked |
 | B2 | Walking through a nether portal crosses seamlessly, no loading screen | observed: Java fork playtest | `entity_portal` hook; cross-level `Passage` crossing is refused `FarLevel` by the engine (`world/passage.rs`) | | blocked |
 | B3 | Nether portals make no ambient hiss | observed: Java fork (sound removed there) | `play_sound` hook cancels `minecraft:block.nether_portal.ambient` at start | | coded |
 | B4 | The end return portal is see-through | observed: Java fork playtest | as B1 | | blocked |
@@ -30,7 +30,7 @@ Status: `todo`, `coded`, `done`, `adapted`, `blocked`, `dropped`.
 | B13 | A hostile mob can spot the player through a portal (line of sight) and aggro | docs: Java fork README | sense/navigation API still to map | | adapted |
 | B14 | Animals follow held food through a portal and can be fed through it | docs: Java fork README | `entity_interact` hook | | todo |
 | B15 | A leashed mob follows its owner through portals, including upright ones (walks to a ground approach beside the portal, not into its centre) | observed: horizontal portals verified by the player; the upright-portal fix is unverified | leash/navigation API still to map | | todo |
-| B16 | You can break and use blocks and hit entities through a portal; sounds carry through | docs: upstream wiki `portals.md` | through-portal raycast hook not found yet | | blocked |
+| B16 | You can break and use blocks and hit entities through a portal; sounds carry through | docs: upstream wiki `portals.md` | sounds: `viewed_level_sound` relays far-side sounds through the nearest portal (inverse transform, distance volume) — coded; break/use through a portal still needs a through-portal raycast (not found yet) | | blocked |
 | B17 | Portal-in-portal viewing (see an end portal through a nether portal) | docs: fork README | rendering recursion, blocked as B1 | | blocked |
 | B18 | Same-level linked portals and mirrors (openings in one dimension) | docs: upstream wiki | `Passage` API: `register_passage`, `player_passage_cross`, client `cross_passage` (SDK `world/passage.rs`, book `how-to/passages.md` at the pin); gateway pairs register both ways and the client crosses on the eye/feet step (singleplayer; dedicated clients have no passage-list API yet) | rule:pairing_takes_nearest_first | coded |
 | B19 | Settings for the behaviours above | docs: wiki `config-options.md` | `register_setting` with `SettingSpec::toggle` | | coded |
@@ -59,7 +59,7 @@ Only builds that were checked.
 
 | Build | `check` and `fits` | Tests | Played |
 |---|---|---|---|
-| 0632bb989214233e82dcd837950a521c15d97d02 | `cargo horizon-mod check` pass (19 API items, portable); direct `build` packs a source-only `.hmod` (no MSVC SDK assets for a direct DLL build); launcher `native-build` (installed+enabled path) compiled `immersive_portals` into `native-0632bb9-10b32388cde1`, then slice 2 into `native-0632bb9-6259d4242ce6` (163 API items), slice 3 into `native-0632bb9-d69d370a3ada` (214 API items), slice 4 into `native-0632bb9-39a46313908f` (296 API items), left_out empty each time | `cargo test`: 12 passed | no |
+| 0632bb989214233e82dcd837950a521c15d97d02 | `cargo horizon-mod check` pass (19 API items, portable); direct `build` packs a source-only `.hmod` (no MSVC SDK assets for a direct DLL build); launcher `native-build` (installed+enabled path) compiled `immersive_portals` into `native-0632bb9-10b32388cde1`, then slice 2 into `native-0632bb9-6259d4242ce6` (163 API items), slice 3 into `native-0632bb9-d69d370a3ada` (214 API items), slice 4 into `native-0632bb9-39a46313908f` (296 API items), slice 5 into `native-0632bb9-3984340ed4fa` (330 API items), left_out empty each time | `cargo test`: 13 passed | no |
 
 ## Debt
 

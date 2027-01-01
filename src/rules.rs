@@ -156,6 +156,24 @@ impl PortalLink {
             .add(far.normal().mul(l.z * self.scale))
     }
 
+    /// Where a far-side point came from: the inverse of `transform_point`.
+    /// A sound heard on the far side replays through the opening at the
+    /// near-side point this returns.
+    pub fn transform_point_inverse(&self, p: V3) -> V3 {
+        let far = self.far_frame();
+        let d = p.sub(far.origin);
+        let l = V3::new(
+            d.dot(far.axis_w) / self.scale,
+            d.dot(far.axis_h) / self.scale,
+            d.dot(far.normal()) / self.scale,
+        );
+        self.near
+            .origin
+            .add(self.near.axis_w.mul(l.x))
+            .add(self.near.axis_h.mul(l.y))
+            .add(self.near.normal().mul(l.z))
+    }
+
     /// A direction (velocity, look) carried through: turned, and scaled with
     /// the link.
     pub fn transform_velocity(&self, v: V3) -> V3 {
@@ -302,6 +320,33 @@ mod tests {
         fn b_same(p: V3) -> V3 {
             V3::new(p.x, p.y, p.z + 1.0)
         }
+    }
+
+    #[test]
+    fn inverse_transform_round_trips() {
+        let link = PortalLink::new(
+            near_frame(),
+            V3::new(100.5, 65.5, 8.5),
+            Turn::Clockwise90,
+            1.0,
+        )
+        .unwrap();
+        for p in [
+            V3::new(0.5, 65.5, 8.5),
+            V3::new(1.5, 66.5, 9.5),
+            V3::new(0.5, 64.5, 7.0),
+        ] {
+            assert_v3(link.transform_point_inverse(link.transform_point(p)), p);
+        }
+        let scaled = PortalLink::new(
+            near_frame(),
+            V3::new(10.5, 65.5, 8.5),
+            Turn::Clockwise180,
+            0.125,
+        )
+        .unwrap();
+        let p = V3::new(8.5, 67.5, 12.5);
+        assert_v3(scaled.transform_point_inverse(scaled.transform_point(p)), p);
     }
 
     #[test]

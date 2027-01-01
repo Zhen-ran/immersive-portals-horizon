@@ -11,12 +11,12 @@ use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mod_api::{
-    AttackEntityEvent, BlockKey, ChunkRef, ClientHost, ClientTickPostEvent, EnderPearlTeleportEvent,
-    EntityPortalEvent, EntityTickPostEvent, Flow, Hooks, LevelLoadEvent, LevelRef, LevelUnloadEvent,
-    LivingRef, LoopContext, Passage, PassageId, PassageTurn, PlayerRef, PlayerTeleportEndGatewayEvent,
-    Players,
-    PlaySoundEvent, PortalAngle, Registrar, RegistrationContext, ServerHost, ServerTickEvent,
-    ServerTickPhase, SettingSpec, TeleportCommandEvent, TicketController, TicketsRegistrar,
+    AttackEntityEvent, BlockKey, ChunkArea, ChunkAreaMode, ChunkPos, ChunkRef, ClientHost,
+    ClientTickPostEvent, EnderPearlTeleportEvent, EntityPortalEvent, EntityTickPostEvent, Flow, Hooks,
+    LevelLoadEvent, LevelRef, LevelUnloadEvent, LivingRef, LoopContext, Passage, PassageId,
+    PassageTurn, PlayerRef, PlayerTeleportEndGatewayEvent, Players, PlaySoundEvent, PortalAngle,
+    Registrar, RegistrationContext, ServerHost, ServerTickEvent, ServerTickPhase, SettingSpec,
+    TeleportCommandEvent, TicketController, TicketsRegistrar, ViewedLevelSoundEvent,
 };
 use mod_api::Vec3 as ApiVec3;
 
@@ -68,13 +68,19 @@ struct Preload {
     expiry: u64,
 }
 
-/// A frame the scan found, kept for cross-portal mob chases.
+/// A frame the scan found, kept for cross-portal mob chases and for asking
+/// the engine to stream the destination level to this player.
 #[derive(Clone, Copy)]
 struct StoredFrame {
     level: LevelRef,
     kind: PortalKind,
+    frame: rules::Frame,
     centre: V3,
     min: BPos,
+    dest_centre: V3,
+    dest_level: Option<LevelRef>,
+    turn: Turn,
+    scale: f64,
 }
 
 /// A mob that was hit through (or beside) a portal and should come after you.
@@ -97,6 +103,7 @@ struct Shared {
     preloads: Vec<Preload>,
     gateway_trips: HashMap<u128, (u64, BPos, PlayerRef)>,
     aggro: Vec<AggroRecord>,
+    player_areas: Vec<(PlayerRef, Vec<ChunkArea>)>,
 }
 
 static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| Mutex::new(Shared::default()));
@@ -354,6 +361,40 @@ impl Hooks for Mod {
         Flow::Continue
     }
 
+    fn viewed_level_sound(&self, host: &mut dyn ClientHost, event: &mut ViewedLevelSoundEvent<'_>) {
+        // A sound from a level this client views (a portal's far side):
+        // replay it through the nearest portal into our own level.
+        let Some(player) = host.local_player() else {
+            return;
+        };
+        let Some(ppos) = player.entity().position(&*host) else {
+            return;
+        };
+        let link = SHARED.lock().ok().and_then(|sh| {
+            sh.frames
+                .iter()
+                .filter(|f| f.dest_level == Some(event.level))
+                .min_by(|a, b| {
+                    let da = dist2(event.position, a.dest_centre);
+                    let db = dist2(event.position, b.dest_centre);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|f| PortalLink {
+                    near: f.frame,
+                    far_origin: f.dest_centre,
+                    turn: f.turn,
+                    scale: f.scale,
+                })
+        });
+        let Some(link) = link else {
+            return;
+        };
+        let at = link.transform_point_inverse(V3::new(event.position[0], event.position[1], event.position[2]));
+        let distance = dist2(ppos, at).sqrt();
+        *event.play_at = Some([at.x, at.y, at.z]);
+        event.volume = (event.volume - (distance / 16.0) as f32).max(0.0);
+    }
+
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         let Some(player) = host.local_player() else {
             if let Ok(mut sh) = SHARED.lock() {
@@ -442,6 +483,7 @@ fn scan_around_players(host: &mut dyn ServerHost) {
         register_cross_level(host, level, PortalKind::Nether, &nether);
         register_cross_level(host, level, PortalKind::EndReturn, &end_portal);
         register_gateway_pairs(host, level, &end_gateway);
+        refresh_view_areas(host, player, level, pos);
     }
 }
 
@@ -458,14 +500,6 @@ fn register_cross_level(host: &mut dyn ServerHost, level: LevelRef, kind: Portal
                 continue;
             }
         }
-        if let Ok(mut sh) = SHARED.lock() {
-            sh.frames.push(StoredFrame {
-                level,
-                kind,
-                centre: frame.frame.origin,
-                min: frame.min,
-            });
-        }
         let exit = match level.portal_destination(&*host, frame.min, [0.6, 1.8]) {
             Ok(exit) => exit,
             Err(e) => {
@@ -478,6 +512,19 @@ fn register_cross_level(host: &mut dyn ServerHost, level: LevelRef, kind: Portal
             _ => Turn::None,
         };
         let dest = V3::new(exit.pos[0], exit.pos[1], exit.pos[2]);
+        if let Ok(mut sh) = SHARED.lock() {
+            sh.frames.push(StoredFrame {
+                level,
+                kind,
+                frame: frame.frame,
+                centre: frame.frame.origin,
+                min: frame.min,
+                dest_centre: dest,
+                dest_level: Some(exit.level),
+                turn,
+                scale: 1.0,
+            });
+        }
         let passage = Passage {
             origin: to_api(frame.frame.origin),
             axis_w: to_api(frame.frame.axis_w),
@@ -525,8 +572,13 @@ fn register_gateway_pairs(host: &mut dyn ServerHost, level: LevelRef, blocks: &[
                 sh.frames.push(StoredFrame {
                     level,
                     kind: PortalKind::EndGateway,
+                    frame: f.frame,
                     centre: f.frame.origin,
                     min: f.min,
+                    dest_centre: f.frame.origin,
+                    dest_level: None,
+                    turn: Turn::None,
+                    scale: 1.0,
                 });
             }
         }
@@ -680,4 +732,57 @@ fn chase_or_target(host: &mut dyn ServerHost, record: &AggroRecord) {
 
 fn dist2(pos: [f64; 3], c: V3) -> f64 {
     (pos[0] - c.x).powi(2) + (pos[1] - c.y).powi(2) + (pos[2] - c.z).powi(2)
+}
+
+/// Ask the engine to keep the destination chunks of nearby portals loaded,
+/// ticking and sent to this player's client (viewed levels). Only called
+/// when the set actually changes.
+fn refresh_view_areas(host: &mut dyn ServerHost, player: PlayerRef, level: LevelRef, pos: [f64; 3]) {
+    let mut dests: Vec<(f64, LevelRef, V3)> = SHARED
+        .lock()
+        .map(|sh| {
+            sh.frames
+                .iter()
+                .filter(|f| f.level == level && f.dest_level.is_some())
+                .filter_map(|f| {
+                    let d = dist2(pos, f.centre);
+                    (d <= 48.0 * 48.0).then_some((d, f.dest_level.unwrap(), f.dest_centre))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    dests.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut areas: Vec<ChunkArea> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (_, dest_level, dc) in dests.into_iter().take(6) {
+        let c = ChunkPos::new(dc.x.floor() as i32 >> 4, dc.z.floor() as i32 >> 4);
+        if !seen.insert(format!("{dest_level:?}|{}|{}", c.x, c.z)) {
+            continue;
+        }
+        areas.push(ChunkArea::new(dest_level, c, 1, ChunkAreaMode::Ticking));
+        areas.push(ChunkArea::new(dest_level, c, 3, ChunkAreaMode::Loaded));
+    }
+    let changed = {
+        let Ok(mut sh) = SHARED.lock() else { return };
+        match sh.player_areas.iter_mut().find(|(p, _)| *p == player) {
+            Some((_, current)) if *current == areas => false,
+            Some((_, current)) => {
+                *current = areas.clone();
+                true
+            }
+            None => {
+                sh.player_areas.push((player, areas.clone()));
+                true
+            }
+        }
+    };
+    if changed {
+        match player.set_chunk_areas(&mut *host, &areas) {
+            Ok(()) => eprintln!(
+                "immersive_portals: viewing {} destination areas for player",
+                areas.len()
+            ),
+            Err(e) => eprintln!("immersive_portals: view areas refused: {e:?}"),
+        }
+    }
 }
