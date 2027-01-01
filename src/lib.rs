@@ -6,15 +6,17 @@
 pub mod registry;
 pub mod rules;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mod_api::{
-    BlockKey, ChunkRef, ClientHost, ClientTickPostEvent, EnderPearlTeleportEvent, EntityPortalEvent,
-    EntityTickPostEvent, Flow, Hooks, LevelLoadEvent, LevelRef, LevelUnloadEvent, Passage, PassageId,
-    PassageTurn, Players, PortalAngle, Registrar, RegistrationContext, ServerHost, ServerTickEvent,
-    ServerTickPhase, SettingSpec, TicketController, TicketsRegistrar,
+    AttackEntityEvent, BlockKey, ChunkRef, ClientHost, ClientTickPostEvent, EnderPearlTeleportEvent,
+    EntityPortalEvent, EntityTickPostEvent, Flow, Hooks, LevelLoadEvent, LevelRef, LevelUnloadEvent,
+    LivingRef, LoopContext, Passage, PassageId, PassageTurn, PlayerRef, PlayerTeleportEndGatewayEvent,
+    Players,
+    PlaySoundEvent, PortalAngle, Registrar, RegistrationContext, ServerHost, ServerTickEvent,
+    ServerTickPhase, SettingSpec, TeleportCommandEvent, TicketController, TicketsRegistrar,
 };
 use mod_api::Vec3 as ApiVec3;
 
@@ -66,15 +68,35 @@ struct Preload {
     expiry: u64,
 }
 
+/// A frame the scan found, kept for cross-portal mob chases.
+#[derive(Clone, Copy)]
+struct StoredFrame {
+    level: LevelRef,
+    kind: PortalKind,
+    centre: V3,
+    min: BPos,
+}
+
+/// A mob that was hit through (or beside) a portal and should come after you.
+#[derive(Clone, Copy)]
+struct AggroRecord {
+    mob_id: u32,
+    player: PlayerRef,
+    expiry: u64,
+}
+
 #[derive(Default)]
 struct Shared {
     keys: Option<PortalKeys>,
     controller: Option<TicketController>,
     registered: HashSet<String>,
     same_level: Vec<SameLevelLink>,
+    frames: Vec<StoredFrame>,
     last_feet: Option<V3>,
     slow_fall: HashSet<u32>,
     preloads: Vec<Preload>,
+    gateway_trips: HashMap<u128, (u64, BPos, PlayerRef)>,
+    aggro: Vec<AggroRecord>,
 }
 
 static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| Mutex::new(Shared::default()));
@@ -144,6 +166,7 @@ impl Hooks for Mod {
         if tick % 20 != 0 {
             return;
         }
+        process_records(host, tick);
         scan_around_players(host);
     }
 
@@ -224,29 +247,110 @@ impl Hooks for Mod {
         };
         let op = (self.next_op.fetch_add(1, Ordering::Relaxed) + 1) as u128;
         let expiry = self.scan_tick.load(Ordering::Relaxed) + 600;
-        let (cx, cz) = (
-            event.target[0].floor() as i32 >> 4,
-            event.target[2].floor() as i32 >> 4,
+        let held = preload_around(host, level, controller, *event.target, op, expiry);
+        eprintln!(
+            "immersive_portals: pearl landing {:?} preloaded {held} chunks",
+            event.target
         );
-        let mut held = 0;
-        for dx in -1..=1 {
-            for dz in -1..=1 {
-                let at = [cx + dx, cz + dz];
-                let Some(chunk) = host.chunk(level, at) else {
-                    continue;
-                };
-                if chunk.set_transient_forced(&mut *host, controller, op, true, false) {
-                    held += 1;
-                    if let Ok(mut sh) = SHARED.lock() {
-                        sh.preloads.push(Preload { chunk, op, expiry });
+        Flow::Continue
+    }
+
+    fn play_sound(&self, _context: &dyn LoopContext, event: &mut PlaySoundEvent<'_>) {
+        // Quiet nether portals: the ambient hiss never starts.
+        if event.starting && event.original.identifier == "minecraft:block.nether_portal.ambient" {
+            *event.sound = None;
+        }
+    }
+
+    fn player_teleport_end_gateway(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerTeleportEndGatewayEvent<'_>,
+    ) -> Flow {
+        if event.cancelled {
+            return Flow::Continue;
+        }
+        let now = self.scan_tick.load(Ordering::Relaxed);
+        // Bounce-back guard: you just came through a gateway and are still
+        // standing in the one you arrived at — going straight back is the
+        // vanilla arrival retrigger, not a choice. Step out first.
+        let recent = SHARED
+            .lock()
+            .ok()
+            .and_then(|sh| sh.gateway_trips.get(&event.player).copied());
+        if let Some((tick, gateway, player)) = recent {
+            if now.saturating_sub(tick) < 600 {
+                if let Some(pos) = player.entity().position(&*host) {
+                    let feet = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+                    if feet == gateway || feet == event.gateway {
+                        eprintln!(
+                            "immersive_portals: gateway bounce blocked for {} at {:?}",
+                            event.name, event.gateway
+                        );
+                        return Flow::Cancel;
                     }
                 }
             }
         }
-        eprintln!(
-            "immersive_portals: pearl landing {:?} preloaded {held} chunks around [{cx}, {cz}]",
-            event.target
-        );
+        if let Some(player) = host.players().player_by_name(event.name) {
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.gateway_trips.insert(event.player, (now, event.gateway, player));
+            }
+        }
+        Flow::Continue
+    }
+
+    fn teleport_command(&self, host: &mut dyn ServerHost, event: &mut TeleportCommandEvent<'_>) -> Flow {
+        if event.cancelled {
+            return Flow::Continue;
+        }
+        if let Some(controller) = SHARED.lock().ok().and_then(|sh| sh.controller) {
+            if let Some(level) = host.level(event.dimension) {
+                let op = (self.next_op.fetch_add(1, Ordering::Relaxed) + 1) as u128;
+                let expiry = self.scan_tick.load(Ordering::Relaxed) + 600;
+                let held = preload_around(host, level, controller, *event.to, op, expiry);
+                eprintln!(
+                    "immersive_portals: /tp landing {:?} in {} preloaded {held} chunks",
+                    event.to, event.dimension
+                );
+            }
+        }
+        Flow::Continue
+    }
+
+    fn attack_entity(&self, host: &mut dyn ServerHost, event: &mut AttackEntityEvent<'_>) -> Flow {
+        if event.cancelled {
+            return Flow::Continue;
+        }
+        let Ok(mob_id) = u32::try_from(event.entity) else {
+            return Flow::Continue;
+        };
+        let Some(entity) = host.entity(mob_id) else {
+            return Flow::Continue;
+        };
+        // This event does not name the attacker; the nearest player to the
+        // mob is the one who just hit it (in singleplayer, the only player).
+        let Some(pos) = entity.position(&*host) else {
+            return Flow::Continue;
+        };
+        let attacker = host
+            .players()
+            .server_players()
+            .into_iter()
+            .filter_map(|p| {
+                let pp = p.entity().position(&*host)?;
+                let d = (pp[0] - pos[0]).powi(2) + (pp[1] - pos[1]).powi(2) + (pp[2] - pos[2]).powi(2);
+                Some((p, d))
+            })
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(p, _)| p);
+        if let Some(player) = attacker {
+            let expiry = self.scan_tick.load(Ordering::Relaxed) + 200;
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.aggro.retain(|r| r.mob_id != mob_id);
+                sh.aggro.push(AggroRecord { mob_id, player, expiry });
+            }
+        }
         Flow::Continue
     }
 
@@ -354,6 +458,14 @@ fn register_cross_level(host: &mut dyn ServerHost, level: LevelRef, kind: Portal
                 continue;
             }
         }
+        if let Ok(mut sh) = SHARED.lock() {
+            sh.frames.push(StoredFrame {
+                level,
+                kind,
+                centre: frame.frame.origin,
+                min: frame.min,
+            });
+        }
         let exit = match level.portal_destination(&*host, frame.min, [0.6, 1.8]) {
             Ok(exit) => exit,
             Err(e) => {
@@ -407,6 +519,18 @@ fn register_gateway_pairs(host: &mut dyn ServerHost, level: LevelRef, blocks: &[
             })
         })
         .collect();
+    if let Ok(mut sh) = SHARED.lock() {
+        for f in &frames {
+            if !sh.frames.iter().any(|s| s.level == level && s.min == f.min) {
+                sh.frames.push(StoredFrame {
+                    level,
+                    kind: PortalKind::EndGateway,
+                    centre: f.frame.origin,
+                    min: f.min,
+                });
+            }
+        }
+    }
     for (a, b) in registry::pair_up(&frames) {
         for (from_i, to_i) in [(a, b), (b, a)] {
             let from = &frames[from_i];
@@ -446,4 +570,114 @@ fn register_gateway_pairs(host: &mut dyn ServerHost, level: LevelRef, blocks: &[
             }
         }
     }
+}
+
+/// Hold the 3x3 chunks around `target` in `level` for a while. Returns how
+/// many chunks the ticket took.
+fn preload_around(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    controller: TicketController,
+    target: [f64; 3],
+    op: u128,
+    expiry: u64,
+) -> usize {
+    let (cx, cz) = (target[0].floor() as i32 >> 4, target[2].floor() as i32 >> 4);
+    let mut held = 0;
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            let Some(chunk) = host.chunk(level, [cx + dx, cz + dz]) else {
+                continue;
+            };
+            if chunk.set_transient_forced(&mut *host, controller, op, true, false) {
+                held += 1;
+                if let Ok(mut sh) = SHARED.lock() {
+                    sh.preloads.push(Preload { chunk, op, expiry });
+                }
+            }
+        }
+    }
+    held
+}
+
+/// Per-scan bookkeeping: forget gateway trips once the player has stepped
+/// out and the grace passed, and keep hit mobs coming after their attacker.
+fn process_records(host: &mut dyn ServerHost, tick: u64) {
+    let trips: Vec<(u128, u64, BPos, PlayerRef)> = SHARED
+        .lock()
+        .map(|sh| {
+            sh.gateway_trips
+                .iter()
+                .map(|(uuid, (t, gw, p))| (*uuid, *t, *gw, *p))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (uuid, t0, gw, player) in trips {
+        let done = tick.saturating_sub(t0) >= 600
+            || (tick.saturating_sub(t0) >= 30
+                && match player.entity().position(&*host) {
+                    Some(pos) => {
+                        [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32] != gw
+                    }
+                    None => true,
+                });
+        if done {
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.gateway_trips.remove(&uuid);
+            }
+        }
+    }
+
+    let records: Vec<AggroRecord> = SHARED
+        .lock()
+        .map(|sh| sh.aggro.iter().copied().filter(|r| tick < r.expiry).collect())
+        .unwrap_or_default();
+    if let Ok(mut sh) = SHARED.lock() {
+        sh.aggro.retain(|r| tick < r.expiry);
+    }
+    for record in &records {
+        chase_or_target(host, record);
+    }
+}
+
+/// Same level: aim the mob at its attacker. Other level: walk it into the
+/// nearest portal frame here — vanilla travel carries it over, and the next
+/// record pass picks the chase up on the far side.
+fn chase_or_target(host: &mut dyn ServerHost, record: &AggroRecord) {
+    let Some(entity) = host.entity(record.mob_id) else {
+        return;
+    };
+    let Some(mob) = host.mob(entity) else {
+        return;
+    };
+    let (Some(player_level), Some(mob_level)) =
+        (record.player.level(&*host), entity.level(&*host))
+    else {
+        return;
+    };
+    if player_level == mob_level {
+        mob.set_target(&mut *host, Some(LivingRef::new(record.player.entity())));
+        return;
+    }
+    let Some(pos) = entity.position(&*host) else {
+        return;
+    };
+    let nearest = SHARED.lock().ok().and_then(|sh| {
+        sh.frames
+            .iter()
+            .filter(|f| f.level == mob_level)
+            .min_by(|a, b| {
+                let da = dist2(pos, a.centre);
+                let db = dist2(pos, b.centre);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|f| f.centre)
+    });
+    if let Some(c) = nearest {
+        mob.move_to(&mut *host, [c.x, c.y, c.z], 1.0);
+    }
+}
+
+fn dist2(pos: [f64; 3], c: V3) -> f64 {
+    (pos[0] - c.x).powi(2) + (pos[1] - c.y).powi(2) + (pos[2] - c.z).powi(2)
 }
