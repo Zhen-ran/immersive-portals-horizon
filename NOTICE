@@ -1,0 +1,9 @@
+Immersive Portals for Horizon is a port of Immersive Portals: Updated 6.4.2 (Zhen-ran's fork) to Horizon.
+
+Original authors: qouteall (original mod), DigitalWolf1313 and contributors (the Updated fork this is based on)
+Original project: https://github.com/Zhen-ran/immersive-portals (fork) and https://github.com/DigitalWolf1313/ImmersivePortalsMod-Updated (upstream)
+Original licence: Apache-2.0, reproduced in LICENSE
+
+Taken from the original: behaviour only; no code or assets. The behaviour was documented from the mod's wiki and readme and from gameplay observed in the Java fork, then written fresh in Rust against the pinned Horizon SDK.
+
+The original authors did not make this port and do not support it. Report its problems at https://github.com/Zhen-ran/immersive-portals-horizon/issues
