@@ -11,9 +11,10 @@ use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mod_api::{
-    BlockKey, ClientHost, ClientTickPostEvent, Hooks, LevelLoadEvent, LevelRef, LevelUnloadEvent,
-    Passage, PassageId, PassageTurn, PortalAngle, Registrar, RegistrationContext, ServerHost,
-    ServerTickEvent, ServerTickPhase, SettingSpec,
+    BlockKey, ChunkRef, ClientHost, ClientTickPostEvent, EnderPearlTeleportEvent, EntityPortalEvent,
+    EntityTickPostEvent, Flow, Hooks, LevelLoadEvent, LevelRef, LevelUnloadEvent, Passage, PassageId,
+    PassageTurn, Players, PortalAngle, Registrar, RegistrationContext, ServerHost, ServerTickEvent,
+    ServerTickPhase, SettingSpec, TicketController, TicketsRegistrar,
 };
 use mod_api::Vec3 as ApiVec3;
 
@@ -57,12 +58,23 @@ struct SameLevelLink {
     height: f64,
 }
 
+/// Chunks held loaded around a pearl landing until `expiry` (server ticks).
+#[derive(Clone, Copy)]
+struct Preload {
+    chunk: ChunkRef,
+    op: u128,
+    expiry: u64,
+}
+
 #[derive(Default)]
 struct Shared {
     keys: Option<PortalKeys>,
+    controller: Option<TicketController>,
     registered: HashSet<String>,
     same_level: Vec<SameLevelLink>,
     last_feet: Option<V3>,
+    slow_fall: HashSet<u32>,
+    preloads: Vec<Preload>,
 }
 
 static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| Mutex::new(Shared::default()));
@@ -83,6 +95,7 @@ fn to_api_turn(t: Turn) -> PassageTurn {
 #[derive(Default)]
 struct Mod {
     scan_tick: AtomicU64,
+    next_op: AtomicU64,
 }
 
 #[mod_api::horizon_mod]
@@ -97,6 +110,7 @@ impl Hooks for Mod {
                 end_portal: registrar.block_key("minecraft:end_portal"),
                 end_gateway: registrar.block_key("minecraft:end_gateway"),
             });
+            sh.controller = Some(registrar.register_ticket_controller("preload", false));
         }
     }
 
@@ -124,12 +138,116 @@ impl Hooks for Mod {
         if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
             return;
         }
-        // Discovery is a scan, so it runs every 20 ticks, not every tick.
         let tick = self.scan_tick.fetch_add(1, Ordering::Relaxed);
+        release_expired_preloads(host, tick);
+        // Discovery is a scan, so it runs every 20 ticks, not every tick.
         if tick % 20 != 0 {
             return;
         }
         scan_around_players(host);
+    }
+
+    fn entity_portal(&self, host: &mut dyn ServerHost, event: &mut EntityPortalEvent<'_>) {
+        // Someone is leaving through the block at `pos`. If it is an end
+        // portal, they arrive in the End falling: start their drift-down.
+        let Some(keys) = SHARED.lock().ok().and_then(|sh| sh.keys) else {
+            return;
+        };
+        let Some(level) = host.level(event.dimension) else {
+            return;
+        };
+        let Some(state) = level.block_state(&*host, event.pos) else {
+            return;
+        };
+        if state.block() == keys.end_portal {
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.slow_fall.insert(event.entity);
+            }
+            eprintln!(
+                "immersive_portals: entity {} entered an end portal at {:?}, drift-down on",
+                event.entity, event.pos
+            );
+        }
+    }
+
+    fn entity_tick_post(&self, host: &mut dyn ServerHost, event: &mut EntityTickPostEvent<'_>) {
+        let granted = SHARED
+            .lock()
+            .map(|sh| sh.slow_fall.contains(&event.entity))
+            .unwrap_or(false);
+        if !granted {
+            return;
+        }
+        // The drift only applies in the End, and only until landing.
+        let mut forget = event.dimension != "minecraft:the_end";
+        if let Some(entity) = host.entity(event.entity) {
+            if entity.on_ground(&*host) == Some(true) {
+                forget = true;
+            } else {
+                if let Some(v) = entity.velocity(&*host) {
+                    let capped = rules::capped_fall_velocity(V3::new(v[0], v[1], v[2]));
+                    if capped.y != v[1] {
+                        entity.set_velocity(&mut *host, [capped.x, capped.y, capped.z]);
+                    }
+                }
+                entity.reset_fall_distance(&mut *host);
+            }
+        } else {
+            forget = true;
+        }
+        if forget {
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.slow_fall.remove(&event.entity);
+            }
+        }
+    }
+
+    fn ender_pearl_teleport(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut EnderPearlTeleportEvent<'_>,
+    ) -> Flow {
+        if event.cancelled {
+            return Flow::Continue;
+        }
+        let Some(controller) = SHARED.lock().ok().and_then(|sh| sh.controller) else {
+            return Flow::Continue;
+        };
+        // The pearl may have crossed a portal: its level is where the target
+        // counts. Fall back to the owner's level for an ordinary throw.
+        let level = host
+            .entity(event.pearl)
+            .and_then(|pearl| pearl.level(&*host))
+            .or_else(|| event.owner.level(&*host));
+        let Some(level) = level else {
+            return Flow::Continue;
+        };
+        let op = (self.next_op.fetch_add(1, Ordering::Relaxed) + 1) as u128;
+        let expiry = self.scan_tick.load(Ordering::Relaxed) + 600;
+        let (cx, cz) = (
+            event.target[0].floor() as i32 >> 4,
+            event.target[2].floor() as i32 >> 4,
+        );
+        let mut held = 0;
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let at = [cx + dx, cz + dz];
+                let Some(chunk) = host.chunk(level, at) else {
+                    continue;
+                };
+                if chunk.set_transient_forced(&mut *host, controller, op, true, false) {
+                    held += 1;
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.preloads.push(Preload { chunk, op, expiry });
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "immersive_portals: pearl landing {:?} preloaded {held} chunks around [{cx}, {cz}]",
+            event.target
+        );
+        Flow::Continue
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
@@ -161,6 +279,24 @@ impl Hooks for Mod {
                 Err(e) => eprintln!("immersive_portals: passage cross refused: {e:?}"),
             }
         }
+    }
+}
+
+fn release_expired_preloads(host: &mut dyn ServerHost, tick: u64) {
+    let Some(controller) = SHARED.lock().ok().and_then(|sh| sh.controller) else {
+        return;
+    };
+    let expired: Vec<Preload> = {
+        let Ok(mut sh) = SHARED.lock() else { return };
+        let (gone, kept): (Vec<Preload>, Vec<Preload>) = sh
+            .preloads
+            .drain(..)
+            .partition(|p| tick >= p.expiry);
+        sh.preloads = kept;
+        gone
+    };
+    for p in expired {
+        p.chunk.set_transient_forced(&mut *host, controller, p.op, false, false);
     }
 }
 

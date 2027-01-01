@@ -20,12 +20,12 @@ Status: `todo`, `coded`, `done`, `adapted`, `blocked`, `dropped`.
 | B3 | Nether portals make no ambient hiss | observed: Java fork (sound removed there) | sound hook still to locate | | todo |
 | B4 | The end return portal is see-through | observed: Java fork playtest | as B1 | | blocked |
 | B5 | Return portal sends a player to their own respawn (bed, else world spawn); non-players go to world spawn | observed: Java fork (enderman at the bed fixed per-player) | `entity_portal` + `LevelRef::portal_destination` (SDK `world/portal_destination.rs`) | | todo |
-| B6 | Entering an end portal drifts you down at most 0.94 blocks/tick, no effect icon, no fall damage, stops on landing; falling straight through into another portal is also safe | observed: tuned values tested in the Java fork | `entity_tick_post` velocity cap + fall-distance reset | | todo |
+| B6 | Entering an end portal drifts you down at most 0.94 blocks/tick, no effect icon, no fall damage, stops on landing; falling straight through into another portal is also safe | observed: tuned values tested in the Java fork | `entity_portal` grants on end-portal entry; `entity_tick_post` caps velocity (`rules::capped_fall_velocity`) and resets fall distance until landing, End only | rule:fall_speed_is_capped_and_nothing_else_changes | coded |
 | B7 | End gateways link to their paired gateway instead of open ground near it, and are see-through | observed: Java fork (pair 96,75,0 <-> 1083,71,31 in log) | `player_teleport_end_gateway` + `EndGatewayTarget`; the view is blocked as B1 | | adapted |
 | B8 | Arriving through a gateway does not bounce you straight back | assumed: the fix exists in the Java fork, still awaiting the player's verdict there | `entity_portal` arrival guard | | todo |
 | B9 | An ender pearl thrown through a portal teleports its owner seamlessly, including into another dimension: no respawn screen, no world reload | observed: Java fork log-verified | `ender_pearl_teleport` hook + chunk-ticket preload (B11) | | todo |
 | B10 | Cross-dimension `/tp` lands without a respawn screen or world reload; same-dimension `/tp` does not drop and reload all chunks | observed: Java fork (same-dimension reload bug found and fixed there) | `teleport_command` hook + `level_loading_screen` | | todo |
-| B11 | Destination chunks are loaded before arrival (no standing-on-air beat, no pop-in at the far side) | observed: Java fork | chunk ticket controller (`parts/tickets.rs`) | | todo |
+| B11 | Destination chunks are loaded before arrival (no standing-on-air beat, no pop-in at the far side) | observed: Java fork | chunk ticket controller (`register_ticket_controller` + transient forced tickets, released after 600 ticks); pearl landings preload 3x3 today, portal destinations follow with the crossing slice | | coded |
 | B12 | A mob hit through a portal knows who hit it and chases back through | observed: Java fork, user-tested | `attack_entity` hook; navigation API still to map | | todo |
 | B13 | A hostile mob can spot the player through a portal (line of sight) and aggro | docs: Java fork README | sense/navigation API still to map | | adapted |
 | B14 | Animals follow held food through a portal and can be fed through it | docs: Java fork README | `entity_interact` hook | | todo |
@@ -59,7 +59,7 @@ Only builds that were checked.
 
 | Build | `check` and `fits` | Tests | Played |
 |---|---|---|---|
-| 0632bb989214233e82dcd837950a521c15d97d02 | `cargo horizon-mod check` pass (19 API items, portable); direct `build` packs a source-only `.hmod` (no MSVC SDK assets for a direct DLL build); launcher `native-build` (installed+enabled path) compiled `immersive_portals` into `native-0632bb9-10b32388cde1`, then slice 2 into `native-0632bb9-6259d4242ce6` (163 API items), left_out empty both times | `cargo test`: 11 passed | no |
+| 0632bb989214233e82dcd837950a521c15d97d02 | `cargo horizon-mod check` pass (19 API items, portable); direct `build` packs a source-only `.hmod` (no MSVC SDK assets for a direct DLL build); launcher `native-build` (installed+enabled path) compiled `immersive_portals` into `native-0632bb9-10b32388cde1`, then slice 2 into `native-0632bb9-6259d4242ce6` (163 API items), slice 3 into `native-0632bb9-d69d370a3ada` (214 API items), left_out empty each time | `cargo test`: 12 passed | no |
 
 ## Debt
 

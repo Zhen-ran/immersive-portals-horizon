@@ -198,6 +198,20 @@ pub fn to_overworld_pos(nether: V3) -> V3 {
     V3::new(nether.x * NETHER_RATIO, nether.y, nether.z * NETHER_RATIO)
 }
 
+/// The fastest anyone falls after coming through an end portal, in blocks per
+/// tick. Tuned by feel in the Java fork: fast enough not to float, slow
+/// enough that the landing never hurts.
+pub const END_PORTAL_MAX_FALL_SPEED: f64 = 0.94;
+
+/// Cap the downward speed, leave everything else alone.
+pub fn capped_fall_velocity(v: V3) -> V3 {
+    if v.y < -END_PORTAL_MAX_FALL_SPEED {
+        V3::new(v.x, -END_PORTAL_MAX_FALL_SPEED, v.z)
+    } else {
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +302,21 @@ mod tests {
         fn b_same(p: V3) -> V3 {
             V3::new(p.x, p.y, p.z + 1.0)
         }
+    }
+
+    #[test]
+    fn fall_speed_is_capped_and_nothing_else_changes() {
+        assert_eq!(
+            capped_fall_velocity(V3::new(0.1, -2.5, 0.3)),
+            V3::new(0.1, -END_PORTAL_MAX_FALL_SPEED, 0.3)
+        );
+        // Upward and gentle falls pass through untouched.
+        assert_eq!(capped_fall_velocity(V3::new(0.0, 0.4, 0.0)).y, 0.4);
+        assert_eq!(capped_fall_velocity(V3::new(0.0, -0.5, 0.0)).y, -0.5);
+        assert_eq!(
+            capped_fall_velocity(V3::new(0.0, -END_PORTAL_MAX_FALL_SPEED, 0.0)).y,
+            -END_PORTAL_MAX_FALL_SPEED
+        );
     }
 
     #[test]
